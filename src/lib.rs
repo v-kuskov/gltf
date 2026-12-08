@@ -161,16 +161,28 @@ pub use self::camera::Camera;
 pub use self::image::Image;
 #[cfg(feature = "import")]
 #[doc(inline)]
+pub use self::import::data_uri;
+#[cfg(feature = "import")]
+#[doc(inline)]
 pub use self::import::import;
 #[cfg(feature = "import")]
 #[doc(inline)]
 pub use self::import::import_buffers;
 #[cfg(feature = "import")]
 #[doc(inline)]
+pub use self::import::import_from_resolver;
+#[cfg(feature = "import")]
+#[doc(inline)]
 pub use self::import::import_images;
 #[cfg(feature = "import")]
 #[doc(inline)]
 pub use self::import::import_slice;
+#[cfg(feature = "import")]
+#[doc(inline)]
+pub use self::import::import_with_resolver;
+#[cfg(feature = "import")]
+#[doc(inline)]
+pub use self::import::UriResolver;
 #[doc(inline)]
 pub use self::material::Material;
 #[doc(inline)]
