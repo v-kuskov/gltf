@@ -1,4 +1,4 @@
-//! Tests for `gltf::import_from_resolver` and `gltf::import_with_resolver`.
+//! Tests for `gltf::import_from_resolver` and `gltf::import_resources_with_resolver`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -39,7 +39,7 @@ impl UriResolver for MemoryResolver {
         self.calls
             .borrow_mut()
             .push((document.to_string(), uri.to_string()));
-        if let Some(bytes) = gltf::data_uri(uri) {
+        if let Some(bytes) = gltf::decode_data_uri(uri) {
             return bytes;
         }
         match self.files.get(uri) {
@@ -153,9 +153,13 @@ fn bin_buffer_comes_from_the_blob() {
     let document = gltf::Gltf::from_slice(json.as_bytes()).unwrap().document;
     let resolver = MemoryResolver::new(&[]);
 
-    let (buffers, images) =
-        gltf::import_with_resolver(&document, "model.gltf", Some(vec![1, 2, 3, 4]), &resolver)
-            .unwrap();
+    let (buffers, images) = gltf::import_resources_with_resolver(
+        &document,
+        "model.gltf",
+        Some(vec![1, 2, 3, 4]),
+        &resolver,
+    )
+    .unwrap();
 
     assert_eq!(buffers[0].0, vec![1, 2, 3, 4]);
     assert!(images.is_empty());
@@ -171,7 +175,8 @@ fn bin_buffer_without_blob_is_rejected() {
     let document = gltf::Gltf::from_slice(json.as_bytes()).unwrap().document;
     let resolver = MemoryResolver::new(&[]);
 
-    let error = gltf::import_with_resolver(&document, "model.gltf", None, &resolver).unwrap_err();
+    let error =
+        gltf::import_resources_with_resolver(&document, "model.gltf", None, &resolver).unwrap_err();
 
     assert!(matches!(error, gltf::Error::MissingBlob));
 }
@@ -198,8 +203,8 @@ fn imports_image_from_relative_uri() {
 }
 
 #[test]
-fn data_uri_decodes_base64_payload() {
-    let bytes = gltf::data_uri("data:application/octet-stream;base64,AQIDBA==")
+fn decode_data_uri_decodes_base64_payload() {
+    let bytes = gltf::decode_data_uri("data:application/octet-stream;base64,AQIDBA==")
         .expect("data URI should be recognized")
         .expect("payload should decode");
 
@@ -207,8 +212,8 @@ fn data_uri_decodes_base64_payload() {
 }
 
 #[test]
-fn data_uri_ignores_a_relative_path() {
-    assert!(gltf::data_uri("model.bin").is_none());
+fn decode_data_uri_ignores_a_relative_path() {
+    assert!(gltf::decode_data_uri("model.bin").is_none());
 }
 
 #[test]

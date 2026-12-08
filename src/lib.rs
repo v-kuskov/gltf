@@ -161,7 +161,7 @@ pub use self::camera::Camera;
 pub use self::image::Image;
 #[cfg(feature = "import")]
 #[doc(inline)]
-pub use self::import::data_uri;
+pub use self::import::decode_data_uri;
 #[cfg(feature = "import")]
 #[doc(inline)]
 pub use self::import::import;
@@ -176,10 +176,10 @@ pub use self::import::import_from_resolver;
 pub use self::import::import_images;
 #[cfg(feature = "import")]
 #[doc(inline)]
-pub use self::import::import_slice;
+pub use self::import::import_resources_with_resolver;
 #[cfg(feature = "import")]
 #[doc(inline)]
-pub use self::import::import_with_resolver;
+pub use self::import::import_slice;
 #[cfg(feature = "import")]
 #[doc(inline)]
 pub use self::import::UriResolver;
@@ -244,6 +244,11 @@ pub enum Error {
     #[cfg(feature = "import")]
     #[cfg_attr(docsrs, doc(cfg(feature = "import")))]
     MissingBlob,
+
+    /// An image buffer view references a missing buffer.
+    #[cfg(feature = "import")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "import")))]
+    MissingBuffer(usize),
 
     /// An external file is referenced in a slice only import without path
     #[cfg(feature = "import")]
@@ -609,6 +614,8 @@ impl std::fmt::Display for Error {
             Error::Image(ref e) => e.fmt(f),
             #[cfg(feature = "import")]
             Error::MissingBlob => write!(f, "missing binary portion of binary glTF"),
+            #[cfg(feature = "import")]
+            Error::MissingBuffer(index) => write!(f, "missing buffer {}", index),
             #[cfg(feature = "import")]
             Error::ExternalReferenceInSliceImport => {
                 write!(f, "external reference in slice only import")

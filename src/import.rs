@@ -14,14 +14,22 @@ type Import = (Document, Vec<buffer::Data>, Vec<image::Data>);
 
 /// Resolves glTF URIs to bytes.
 ///
-/// The crate passes every external URI to this trait unchanged. The
-/// implementation owns percent-decoding, joining, scheme dispatch, and
-/// normalization.
+/// The crate passes every URI to this trait unchanged, including `data:`
+/// URIs. The implementation owns percent-decoding, joining, scheme dispatch,
+/// and normalization. The implementation also:
+///
+/// - rejects `..` escapes,
+/// - strips `?` and `#`,
+/// - caches or deduplicates if it wants,
+/// - returns `Error::Io(NotFound)` for a missing entry.
+///
+/// The resolver is trusted. The crate provides no sandbox.
 pub trait UriResolver {
     /// Resolve `uri` relative to `document` and return the bytes.
     ///
     /// `document` is the location of the glTF document, as the caller knows
-    /// it. `uri` is the raw URI from the glTF JSON.
+    /// it. The crate passes an empty string when it reads the document
+    /// itself. `uri` is the raw URI from the glTF JSON.
     fn resolve(&self, document: &str, uri: &str) -> Result<Vec<u8>>;
 }
 
@@ -31,6 +39,21 @@ where
 {
     fn resolve(&self, document: &str, uri: &str) -> Result<Vec<u8>> {
         self(document, uri)
+    }
+}
+
+/// The document location and the resolver, passed as one value.
+struct ResolverContext<'a, R: ?Sized> {
+    document_path: &'a str,
+    resolver: &'a R,
+}
+
+impl<'a, R> ResolverContext<'a, R>
+where
+    R: UriResolver + ?Sized,
+{
+    fn resolve(&self, uri: &str) -> Result<Vec<u8>> {
+        self.resolver.resolve(self.document_path, uri)
     }
 }
 
@@ -111,7 +134,7 @@ where
 ///
 /// Returns `None` when `uri` is not a data URI. The caller decides how to
 /// resolve other schemes.
-pub fn data_uri(uri: &str) -> Option<Result<Vec<u8>>> {
+pub fn decode_data_uri(uri: &str) -> Option<Result<Vec<u8>>> {
     match Scheme::parse(uri) {
         Scheme::Data(_, base64) => Some(base64::decode(base64).map_err(Error::Base64)),
         _ => None,
@@ -173,6 +196,54 @@ pub fn import_buffers(
     Ok(buffers)
 }
 
+fn image_format(
+    mime_type: Option<&str>,
+    uri: Option<&str>,
+    encoded_image: &[u8],
+) -> Result<image_crate::ImageFormat> {
+    #[cfg(feature = "guess_mime_type")]
+    let guess_format = |encoded_image: &[u8]| match image_crate::guess_format(encoded_image) {
+        Ok(image_crate::ImageFormat::Png) => Some(Png),
+        Ok(image_crate::ImageFormat::Jpeg) => Some(Jpeg),
+        #[cfg(feature = "EXT_texture_webp")]
+        Ok(image_crate::ImageFormat::WebP) => Some(WebP),
+        _ => None,
+    };
+    #[cfg(not(feature = "guess_mime_type"))]
+    let guess_format = |_encoded_image: &[u8]| None;
+
+    let from_mime = match mime_type {
+        Some("image/png") => Some(Png),
+        Some("image/jpeg") => Some(Jpeg),
+        #[cfg(feature = "EXT_texture_webp")]
+        Some("image/webp") => Some(WebP),
+        _ => None,
+    };
+    if let Some(format) = from_mime {
+        return Ok(format);
+    }
+
+    let from_uri = match uri.and_then(|uri| uri.rsplit('.').next()) {
+        Some("png") => Some(Png),
+        Some("jpg") | Some("jpeg") => Some(Jpeg),
+        #[cfg(feature = "EXT_texture_webp")]
+        Some("webp") => Some(WebP),
+        _ => None,
+    };
+    if let Some(format) = from_uri {
+        return Ok(format);
+    }
+
+    guess_format(encoded_image).ok_or(Error::UnsupportedImageEncoding)
+}
+
+fn out_of_bounds() -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "image buffer view is out of bounds",
+    ))
+}
+
 impl image::Data {
     /// Construct an image data object by reading the given source.
     /// If `base` is provided, then external filesystem references will
@@ -182,75 +253,29 @@ impl image::Data {
         base: Option<&Path>,
         buffer_data: &[buffer::Data],
     ) -> Result<Self> {
-        #[cfg(feature = "guess_mime_type")]
-        let guess_format = |encoded_image: &[u8]| match image_crate::guess_format(encoded_image) {
-            Ok(image_crate::ImageFormat::Png) => Some(Png),
-            Ok(image_crate::ImageFormat::Jpeg) => Some(Jpeg),
-            #[cfg(feature = "EXT_texture_webp")]
-            Ok(image_crate::ImageFormat::WebP) => Some(WebP),
-            _ => None,
-        };
-        #[cfg(not(feature = "guess_mime_type"))]
-        let guess_format = |_encoded_image: &[u8]| None;
         let decoded_image = match source {
-            image::Source::Uri { uri, mime_type } if base.is_some() => match Scheme::parse(uri) {
-                Scheme::Data(Some(annoying_case), base64) => {
-                    let encoded_image = base64::decode(base64).map_err(Error::Base64)?;
-                    let encoded_format = match annoying_case {
-                        "image/png" => Png,
-                        "image/jpeg" => Jpeg,
-                        #[cfg(feature = "EXT_texture_webp")]
-                        "image/webp" => WebP,
-                        _ => match guess_format(&encoded_image) {
-                            Some(format) => format,
-                            None => return Err(Error::UnsupportedImageEncoding),
-                        },
-                    };
-
-                    image_crate::load_from_memory_with_format(&encoded_image, encoded_format)?
-                }
-                Scheme::Unsupported => return Err(Error::UnsupportedScheme),
-                _ => {
-                    let encoded_image = Scheme::read(base, uri)?;
-                    let encoded_format = match mime_type {
-                        Some("image/png") => Png,
-                        Some("image/jpeg") => Jpeg,
-                        #[cfg(feature = "EXT_texture_webp")]
-                        Some("image/webp") => WebP,
-                        Some(_) => match guess_format(&encoded_image) {
-                            Some(format) => format,
-                            None => return Err(Error::UnsupportedImageEncoding),
-                        },
-                        None => match uri.rsplit('.').next() {
-                            Some("png") => Png,
-                            Some("jpg") | Some("jpeg") => Jpeg,
-                            #[cfg(feature = "EXT_texture_webp")]
-                            Some("webp") => WebP,
-                            _ => match guess_format(&encoded_image) {
-                                Some(format) => format,
-                                None => return Err(Error::UnsupportedImageEncoding),
-                            },
-                        },
-                    };
-                    image_crate::load_from_memory_with_format(&encoded_image, encoded_format)?
-                }
-            },
-            image::Source::View { view, mime_type } => {
-                let parent_buffer_data = &buffer_data[view.buffer().index()].0;
-                let begin = view.offset();
-                let end = begin + view.length();
-                let encoded_image = &parent_buffer_data[begin..end];
-                let encoded_format = match mime_type {
-                    "image/png" => Png,
-                    "image/jpeg" => Jpeg,
-                    #[cfg(feature = "EXT_texture_webp")]
-                    "image/webp" => WebP,
-                    _ => match guess_format(encoded_image) {
-                        Some(format) => format,
-                        None => return Err(Error::UnsupportedImageEncoding),
-                    },
+            image::Source::Uri { uri, mime_type } if base.is_some() => {
+                let (encoded_image, media_type) = match Scheme::parse(uri) {
+                    Scheme::Data(media_type, base64) => {
+                        (base64::decode(base64).map_err(Error::Base64)?, media_type)
+                    }
+                    Scheme::Unsupported => return Err(Error::UnsupportedScheme),
+                    _ => (Scheme::read(base, uri)?, mime_type),
                 };
-                image_crate::load_from_memory_with_format(encoded_image, encoded_format)?
+                let format = image_format(media_type.or(mime_type), Some(uri), &encoded_image)?;
+                image_crate::load_from_memory_with_format(&encoded_image, format)?
+            }
+            image::Source::View { view, mime_type } => {
+                let index = view.buffer().index();
+                let parent_buffer_data =
+                    &buffer_data.get(index).ok_or(Error::MissingBuffer(index))?.0;
+                let begin = view.offset();
+                let end = begin.checked_add(view.length()).ok_or_else(out_of_bounds)?;
+                let encoded_image = parent_buffer_data
+                    .get(begin..end)
+                    .ok_or_else(out_of_bounds)?;
+                let format = image_format(Some(mime_type), None, encoded_image)?;
+                image_crate::load_from_memory_with_format(encoded_image, format)?
             }
             _ => return Err(Error::ExternalReferenceInSliceImport),
         };
@@ -259,52 +284,25 @@ impl image::Data {
     }
 
     /// Construct an image data object through a resolver.
-    pub(crate) fn from_source_with<R>(
+    fn from_source_with<R>(
         source: image::Source<'_>,
-        document_path: &str,
         buffer_data: &[buffer::Data],
-        resolver: &R,
+        context: &ResolverContext<'_, R>,
     ) -> Result<Self>
     where
         R: UriResolver + ?Sized,
     {
-        #[cfg(feature = "guess_mime_type")]
-        let guess_format = |encoded_image: &[u8]| match image_crate::guess_format(encoded_image) {
-            Ok(image_crate::ImageFormat::Png) => Some(Png),
-            Ok(image_crate::ImageFormat::Jpeg) => Some(Jpeg),
-            #[cfg(feature = "EXT_texture_webp")]
-            Ok(image_crate::ImageFormat::WebP) => Some(WebP),
-            _ => None,
-        };
-        #[cfg(not(feature = "guess_mime_type"))]
-        let guess_format = |_encoded_image: &[u8]| None;
-
         let (encoded_image, mime_type, uri) = match source {
             image::Source::View { view, mime_type } => {
                 let index = view.buffer().index();
-                let parent = buffer_data.get(index).ok_or_else(|| {
-                    Error::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "image buffer view references a missing buffer",
-                    ))
-                })?;
+                let parent = buffer_data.get(index).ok_or(Error::MissingBuffer(index))?;
                 let begin = view.offset();
-                let end = begin.checked_add(view.length()).ok_or_else(|| {
-                    Error::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "image buffer view is out of bounds",
-                    ))
-                })?;
-                let bytes = parent.0.get(begin..end).ok_or_else(|| {
-                    Error::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "image buffer view is out of bounds",
-                    ))
-                })?;
+                let end = begin.checked_add(view.length()).ok_or_else(out_of_bounds)?;
+                let bytes = parent.0.get(begin..end).ok_or_else(out_of_bounds)?;
                 (bytes.to_vec(), Some(mime_type), None)
             }
             image::Source::Uri { uri, mime_type } => {
-                let bytes = resolver.resolve(document_path, uri)?;
+                let bytes = context.resolve(uri)?;
                 // A `data:` URI carries its media type in the URI itself.
                 let mime_type = mime_type.or_else(|| match Scheme::parse(uri) {
                     Scheme::Data(Some(media_type), _) => Some(media_type),
@@ -314,29 +312,8 @@ impl image::Data {
             }
         };
 
-        let encoded_format = match mime_type {
-            Some("image/png") => Png,
-            Some("image/jpeg") => Jpeg,
-            #[cfg(feature = "EXT_texture_webp")]
-            Some("image/webp") => WebP,
-            Some(_) => match guess_format(&encoded_image) {
-                Some(format) => format,
-                None => return Err(Error::UnsupportedImageEncoding),
-            },
-            None => match uri.and_then(|uri| uri.rsplit('.').next()) {
-                Some("png") => Png,
-                Some("jpg") | Some("jpeg") => Jpeg,
-                #[cfg(feature = "EXT_texture_webp")]
-                Some("webp") => WebP,
-                _ => match guess_format(&encoded_image) {
-                    Some(format) => format,
-                    None => return Err(Error::UnsupportedImageEncoding),
-                },
-            },
-        };
-
-        let decoded_image =
-            image_crate::load_from_memory_with_format(&encoded_image, encoded_format)?;
+        let format = image_format(mime_type, uri, &encoded_image)?;
+        let decoded_image = image_crate::load_from_memory_with_format(&encoded_image, format)?;
         image::Data::new(decoded_image)
     }
 }
@@ -368,9 +345,9 @@ fn import_impl(Gltf { document, blob }: Gltf, base: Option<&Path>) -> Result<Imp
 
 /// Import buffer and image data through a resolver.
 ///
-/// The document must already be parsed. The crate passes every external URI
-/// to the resolver unchanged.
-pub fn import_with_resolver<R>(
+/// The document must already be parsed. The crate passes every URI to the
+/// resolver unchanged, including `data:` URIs.
+pub fn import_resources_with_resolver<R>(
     document: &Document,
     document_path: &str,
     mut blob: Option<Vec<u8>>,
@@ -379,51 +356,44 @@ pub fn import_with_resolver<R>(
 where
     R: UriResolver + ?Sized,
 {
+    let context = ResolverContext {
+        document_path,
+        resolver,
+    };
+
     let mut buffers = Vec::new();
     for buffer in document.buffers() {
         let data = match buffer.source() {
-            buffer::Source::Uri(uri) => resolver.resolve(document_path, uri)?,
+            buffer::Source::Uri(uri) => context.resolve(uri)?,
             buffer::Source::Bin => blob.take().ok_or(Error::MissingBlob)?,
         };
         buffers.push(buffer_from_bytes(data, &buffer)?);
     }
 
-    let images = import_images_with(document, document_path, &buffers, resolver)?;
-
-    Ok((buffers, images))
-}
-
-fn import_images_with<R>(
-    document: &Document,
-    document_path: &str,
-    buffer_data: &[buffer::Data],
-    resolver: &R,
-) -> Result<Vec<image::Data>>
-where
-    R: UriResolver + ?Sized,
-{
     let mut images = Vec::new();
     for image in document.images() {
         images.push(image::Data::from_source_with(
             image.source(),
-            document_path,
-            buffer_data,
-            resolver,
+            &buffers,
+            &context,
         )?);
     }
-    Ok(images)
+
+    Ok((buffers, images))
 }
 
 /// Import glTF 2.0 and its resources through a resolver.
 ///
-/// The resolver reads the document first, then every external reference.
+/// The resolver reads the document first with an empty `document` argument,
+/// then every reference.
 pub fn import_from_resolver<R>(resolver: &R, document_path: &str) -> Result<Import>
 where
     R: UriResolver + ?Sized,
 {
     let bytes = resolver.resolve("", document_path)?;
     let Gltf { document, blob } = Gltf::from_slice(&bytes)?;
-    let (buffers, images) = import_with_resolver(&document, document_path, blob, resolver)?;
+    let (buffers, images) =
+        import_resources_with_resolver(&document, document_path, blob, resolver)?;
     Ok((document, buffers, images))
 }
 
@@ -537,5 +507,48 @@ mod tests {
             Scheme::read(None, "%FF%FE"),
             Err(Error::UnsupportedScheme)
         ));
+    }
+
+    #[test]
+    fn missing_buffer_view_is_an_error() {
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "buffers": [ { "uri": "model.bin", "byteLength": 4 } ],
+            "bufferViews": [ { "buffer": 0, "byteOffset": 0, "byteLength": 4 } ],
+            "images": [ { "bufferView": 0, "mimeType": "image/png" } ]
+        }"#;
+        let document = crate::Gltf::from_slice(json.as_bytes()).unwrap().document;
+        let image = document.images().next().unwrap();
+        let resolver = |_document: &str, _uri: &str| -> Result<Vec<u8>> {
+            Err(Error::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "missing",
+            )))
+        };
+        let context = ResolverContext {
+            document_path: "model.gltf",
+            resolver: &resolver,
+        };
+
+        let error = image::Data::from_source_with(image.source(), &[], &context).unwrap_err();
+
+        assert!(matches!(error, Error::MissingBuffer(0)));
+    }
+
+    #[test]
+    fn missing_buffer_view_in_from_source_is_an_error() {
+        let json = r#"{
+            "asset": { "version": "2.0" },
+            "buffers": [ { "uri": "model.bin", "byteLength": 4 } ],
+            "bufferViews": [ { "buffer": 0, "byteOffset": 0, "byteLength": 4 } ],
+            "images": [ { "bufferView": 0, "mimeType": "image/png" } ]
+        }"#;
+        let document = crate::Gltf::from_slice(json.as_bytes()).unwrap().document;
+        let image = document.images().next().unwrap();
+
+        let error =
+            image::Data::from_source(image.source(), Some(Path::new(".")), &[]).unwrap_err();
+
+        assert!(matches!(error, Error::MissingBuffer(0)));
     }
 }
