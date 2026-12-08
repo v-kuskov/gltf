@@ -11,3 +11,5 @@ gltf-utils/Cargo.lock
 *.bk
 glTF-Sample-Models
 glTF-Sample-Assets
+/.pi
+/.scratch
